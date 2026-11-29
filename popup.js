@@ -28,7 +28,7 @@ $('ai').onclick=async()=>{
  if(manual&&!/^[a-zA-Z0-9._-]+$/.test(manual))throw Error('Invalid model name.');
  const categories=current.data.fields.map(f=>classify(f)||(/password|otp|pin|cvv|secret/i.test(f.label)?'sensitive credential':/bank|account|aadhaar|passport/i.test(f.label)?'sensitive identity or finance':'other field'));
  const payload={categories,risk:current.risk.risks.map(r=>r.message)};
- const body=JSON.stringify({contents:[{parts:[{text:'Explain these generic form categories and security signals in '+$('lang').value+'. Give concise practical verification steps and field meanings. Do not certify the site safe. Data: '+JSON.stringify(payload)}]}]});
+ const body=JSON.stringify({contents:[{parts:[{text:'Explain these generic form categories and security signals in '+$('lang').value+'. Use plain text only, no Markdown. Maximum 110 words. Use three short sections: Overview, Risk signals, and What to do. Explain only the supplied categories and signals; do not infer missing details. Do not certify the site safe. Data: '+JSON.stringify(payload)}]}]});
  let candidates=manual?[manual]:[];
  try{
   const response=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',{headers:{'x-goog-api-key':apiKey},signal:AbortSignal.timeout(12000)});
@@ -41,13 +41,13 @@ $('ai').onclick=async()=>{
  for(let i=0;i<selected.length;i++){
   const m=selected[i];
   $('answer').textContent='Asking '+m+(i?' (fallback)…':'…');
-  const resp=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',{method:'POST',headers:{'x-goog-api-key':apiKey,'Content-Type':'application/json'},body,signal:AbortSignal.timeout(20000)});
+  let resp;try{resp=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',{method:'POST',headers:{'x-goog-api-key':apiKey,'Content-Type':'application/json'},body,signal:AbortSignal.timeout(20000)});}catch(e){last='Request failed for '+m;continue;}
   const result=await resp.json().catch(()=>({}));
-  if(resp.ok){const answer=result.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('\n');if(answer){$('answer').textContent=answer+'\n\nModel: '+m;return;}last='Model returned no text.';continue;}
+  if(resp.ok){const answer=result.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('\n');if(answer){$('answer').textContent=answer.replace(/^#{1,6}\s+/gm,'').replace(/\*\*([^*]+)\*\*/g,'$1').replace(/^\s*[-*]\s+/gm,'• ').replace(/^\s*---\s*$/gm,'').trim()+'\n\nModel: '+m;return;}last='Model returned no text.';continue;}
   last=result.error?.message||'API error '+resp.status;
   const unavailable=resp.status===404||([400,403].includes(resp.status)&&/model.*(not available|no longer|not found|not supported|not accessible|access)/i.test(last));
   const overloaded=[500,502,503,504].includes(resp.status);
-  if(!unavailable&&!overloaded)throw Error(last);
+  if(!unavailable&&!overloaded&&resp.status!==429)throw Error(last);
   if(overloaded&&i+1<selected.length)await new Promise(resolve=>setTimeout(resolve,1000*2**i));
  }
  throw Error(last);
