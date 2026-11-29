@@ -12,4 +12,38 @@ async function scan(){current=null;plan=[];$('results').hidden=true;$('preview')
 $('scan').onclick=scan;
 $('fill').onclick=async()=>{if(!current)return;if(current.risk.score>=20){$('status').textContent='Autofill disabled when risk signals require review.';return;}const {profile={}}=await chrome.storage.local.get('profile');plan=current.data.fields.filter(f=>!f.readOnly&&['text','email','tel','search'].includes(f.type)).map(f=>({...f,key:classify(f)})).filter(f=>f.key&&profile[f.key]).map(f=>({...f,value:profile[f.key]}));$('previewText').textContent=plan.length?'Fill only these blank fields: '+plan.map(f=>f.label).join(', '):'No matching saved profile fields. Open settings to add a profile.';$('apply').disabled=!plan.length;$('preview').hidden=false;};
 $('apply').onclick=async()=>{if(!current||!plan.length)return;try{const [fresh]=await chrome.scripting.executeScript({target:{tabId:current.tab},func:inspectPage});if(fresh.result.origin!==current.data.origin||assess(fresh.result).score>=20){$('status').textContent='Page changed or now needs review. Rescan before filling.';return;}const [r]=await chrome.scripting.executeScript({target:{tabId:current.tab},args:[plan,current.data.origin,current.data.host],func:(items,origin,host)=>{if(location.origin!==origin||location.hostname!==host)return 0;const all=[...document.querySelectorAll('input,select,textarea')];let n=0;for(const i of items){const e=all[i.index];if(!e||e.value||e.disabled||e.readOnly||e.type!==i.type||!e.getClientRects().length||getComputedStyle(e).visibility==='hidden')continue;const label=(Array.from(e.labels||[]).map(l=>l.innerText).join(' ')||e.getAttribute('aria-label')||e.placeholder||e.name||e.id||e.type).trim().replace(/\s+/g,' ').slice(0,100);if(label!==i.label)continue;e.value=i.value;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));n++;}return n;}});$('status').textContent='Filled '+r.result+' fields. Review before submitting.';$('preview').hidden=true;plan=[];}catch(e){$('status').textContent=e.message;}};
-$('ai').onclick=async()=>{if(!current)return;const {apiKey,model}=await chrome.storage.local.get(['apiKey','model']);if(!apiKey){$('answer').textContent='Add a Gemini API key in settings first.';return;}const button=$('ai');button.disabled=true;$('answer').textContent='Asking Gemini…';try{let m=model?.trim();if(!m){const response=await fetch('https://generativelanguage.googleapis.com/v1beta/models',{headers:{'x-goog-api-key':apiKey}});if(!response.ok)throw Error('Model discovery failed: '+response.status);const {models=[]}=await response.json();m=models.find(x=>/flash/i.test(x.name)&&!/image|audio|tts|live|preview/i.test(x.name)&&x.supportedGenerationMethods?.includes('generateContent'))?.name;if(!m)throw Error('Set an available model in settings.');}m=m.replace(/^models\//,'');if(!/^[a-zA-Z0-9._-]+$/.test(m))throw Error('Invalid model name.');const categories=current.data.fields.map(f=>classify(f)||(/password|otp|pin|cvv|secret/i.test(f.label)?'sensitive credential':/bank|account|aadhaar|passport/i.test(f.label)?'sensitive identity or finance':'other field'));const payload={categories,risk:current.risk.risks.map(r=>r.message)};const resp=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',{method:'POST',headers:{'x-goog-api-key':apiKey,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:'Explain these generic form categories and security signals in '+$('lang').value+'. Give concise practical verification steps and field meanings. Do not certify the site safe. Data: '+JSON.stringify(payload)}]}]})});const result=await resp.json();if(!resp.ok)throw Error(result.error?.message||'API error '+resp.status);$('answer').textContent=result.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('\n')||'No text returned.';}catch(e){$('answer').textContent='Gemini unavailable: '+e.message;}finally{button.disabled=false;}};
+function rankedModels(models){
+ return models.filter(x=>/^models\/gemini-\d+(?:[.-]\d+)?-flash(?:-lite)?$/i.test(x.name)&&x.supportedGenerationMethods?.includes('generateContent')).sort((a,b)=>{
+ const ver=x=>{const m=x.name.match(/gemini-(\d+)(?:[.-](\d+))?/i);return Number(m[1])*1000+Number(m[2]||0);};
+ return ver(b)-ver(a)||Number(a.name.includes('-lite'))-Number(b.name.includes('-lite'));
+ }).map(x=>x.name.replace(/^models\//,''));
+}
+$('ai').onclick=async()=>{
+ if(!current)return;
+ const {apiKey,model}=await chrome.storage.local.get(['apiKey','model']);
+ if(!apiKey){$('answer').textContent='Add a Gemini API key in settings first.';return;}
+ const button=$('ai');button.disabled=true;$('answer').textContent='Asking Gemini…';
+ try{
+ const manual=model?.trim().replace(/^models\//,'');
+ if(manual&&!/^[a-zA-Z0-9._-]+$/.test(manual))throw Error('Invalid model name.');
+ const categories=current.data.fields.map(f=>classify(f)||(/password|otp|pin|cvv|secret/i.test(f.label)?'sensitive credential':/bank|account|aadhaar|passport/i.test(f.label)?'sensitive identity or finance':'other field'));
+ const payload={categories,risk:current.risk.risks.map(r=>r.message)};
+ const body=JSON.stringify({contents:[{parts:[{text:'Explain these generic form categories and security signals in '+$('lang').value+'. Give concise practical verification steps and field meanings. Do not certify the site safe. Data: '+JSON.stringify(payload)}]}]});
+ let candidates=manual?[manual]:[];
+ if(!manual){
+  const response=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',{headers:{'x-goog-api-key':apiKey}});
+  if(!response.ok)throw Error('Model discovery failed: '+response.status);
+  const {models=[]}=await response.json();candidates=rankedModels(models);
+ }
+ if(!candidates.length)throw Error('No compatible Flash model found. Enter a model ID in settings.');
+ let last='No available model.';
+ for(const m of candidates.slice(0,5)){
+  const resp=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',{method:'POST',headers:{'x-goog-api-key':apiKey,'Content-Type':'application/json'},body});
+  const result=await resp.json();
+  if(resp.ok){$('answer').textContent=(result.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('\n')||'No text returned.')+'\n\nModel: '+m;return;}
+  last=result.error?.message||'API error '+resp.status;
+  if(manual||!(resp.status===404||([400,403].includes(resp.status)&&/model.*(not available|no longer|not found|not supported|not accessible|access)/i.test(last))))throw Error(last);
+ }
+ throw Error(last);
+ }catch(e){$('answer').textContent='Gemini unavailable: '+e.message;}finally{button.disabled=false;}
+};
